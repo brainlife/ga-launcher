@@ -2,7 +2,7 @@
 
 rm -f pull.log
 
-set -ex
+set -e
 
 #I need to point to the right api server based on the environment we are in
 host=brainlife.io
@@ -109,11 +109,10 @@ fi
 #is unprivileged so it can't run s3fs itself). Mirrors mount_task_s3() in docker/runner/bootstrap.sh.
 #s3 mounts are best-effort - a failure here must not stop the notebook from launching
 s3_mount=""
-if [ -n "$BRAINLIFE_API_URL" ] && [ -n "$BRAINLIFE_API_JWT" ] && [ -n "$TASK_ID" ]; then
+if [ -n "$BRAINLIFE_API_URL" ] && [ -n "$TASK_ID" ]; then
     set +e
     export AWS_REGION="${AWS_REGION:-us-east-2}"
-    mounts=$(curl -fsS -H "Authorization: Bearer $BRAINLIFE_API_JWT" "$BRAINLIFE_API_URL/task/$TASK_ID/bootstrap")
-    if [ $? -ne 0 ]; then
+    if ! mounts=$(./fetch_bootstrap.sh); then
         echo "failed to fetch bootstrap metadata - continuing without s3 mounts"
         mounts='{"mounts":[]}'
     fi

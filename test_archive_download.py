@@ -1,13 +1,16 @@
 """Archive security tests use real stdlib archive readers and local fixtures."""
 
 import io
+import errno
 import os
 from pathlib import Path
 import stat
 import struct
 import tarfile
 import tempfile
+import types
 import unittest
+from unittest import mock
 import warnings
 import zipfile
 
@@ -163,6 +166,84 @@ class ArchiveTests(unittest.TestCase):
         archives.publish_directory(self.destination, target)
         self.assertEqual((target / "complete").read_text(), "new contents")
         self.assertFalse(self.destination.exists())
+
+    def unsupported_rename(self, failure=errno.EINVAL):
+        def rename(*_):
+            archives.ctypes.set_errno(failure)
+            return -1
+        return mock.patch.object(archives.ctypes, "CDLL", return_value=types.SimpleNamespace(renameat2=rename))
+
+    def test_unsupported_no_replace_uses_exclusive_reservation_and_complete_rename(self):
+        for failure in {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            source, target = self.root / f"source-{failure}", self.root / f"target-{failure}"
+            source.mkdir()
+            (source / "complete").write_bytes(b"complete dataset")
+            with self.subTest(errno=failure), self.unsupported_rename(failure):
+                archives.publish_directory(source, target)
+            self.assertEqual((target / "complete").read_bytes(), b"complete dataset")
+            self.assertFalse(source.exists())
+
+    def test_fallback_does_not_replace_preexisting_targets(self):
+        for kind in ["empty", "nonempty", "file", "symlink"]:
+            target = self.root / kind
+            if kind in ("empty", "nonempty"):
+                target.mkdir()
+                if kind == "nonempty":
+                    (target / "keep").write_text("preserve")
+            elif kind == "file":
+                target.write_text("preserve")
+            else:
+                target.symlink_to(self.root / "missing")
+            with self.subTest(kind=kind), self.unsupported_rename(), mock.patch.object(archives.os, "rename") as rename:
+                with self.assertRaises(archives.ArchiveError) as error:
+                    archives.publish_directory(self.destination, target)
+                self.assertEqual(error.exception.reason, "exists")
+                rename.assert_not_called()
+            self.assertTrue(os.path.lexists(target))
+        self.assertEqual((self.root / "nonempty/keep").read_text(), "preserve")
+        self.assertEqual((self.root / "file").read_text(), "preserve")
+
+    def test_permission_failure_does_not_attempt_fallback(self):
+        with self.unsupported_rename(errno.EACCES), mock.patch.object(archives, "reserved_rename") as fallback:
+            with self.assertRaises(archives.ArchiveError):
+                archives.publish_directory(self.destination, self.root / "target")
+            fallback.assert_not_called()
+
+    def test_fallback_failure_or_cancellation_removes_only_empty_reservation(self):
+        for failure in [OSError("rename failed"), KeyboardInterrupt()]:
+            target = self.root / "failed"
+            expected = KeyboardInterrupt if isinstance(failure, KeyboardInterrupt) else archives.ArchiveError
+            with self.unsupported_rename(), mock.patch.object(archives.os, "rename", side_effect=failure):
+                with self.assertRaises(expected):
+                    archives.publish_directory(self.destination, target)
+            self.assertFalse(target.exists())
+            self.assertTrue(self.destination.exists())
+
+    def test_replaced_reservation_is_detected_and_foreign_data_preserved(self):
+        target = self.root / "replaced"
+        def replace_reservation(_):
+            target.rmdir()
+            target.mkdir()
+            (target / "foreign").write_text("preserve")
+            return []
+        with self.unsupported_rename(), mock.patch.object(archives.os, "listdir", side_effect=replace_reservation), \
+                mock.patch.object(archives.os, "rename") as rename:
+            with self.assertRaises(archives.ArchiveError):
+                archives.publish_directory(self.destination, target)
+            rename.assert_not_called()
+        self.assertEqual((target / "foreign").read_text(), "preserve")
+        self.assertTrue(self.destination.exists())
+
+    def test_cleanup_preserves_foreign_contents_added_to_own_reservation(self):
+        target = self.root / "modified"
+        def fail_after_modification(*_, **__):
+            (target / "foreign").write_text("preserve")
+            raise OSError("rename failed")
+        with self.unsupported_rename(), mock.patch.object(archives.os, "rename", side_effect=fail_after_modification):
+            with self.assertRaises(archives.ArchiveError):
+                archives.publish_directory(self.destination, target)
+        self.assertEqual((target / "foreign").read_text(), "preserve")
+        self.assertTrue(self.destination.exists())
 
 
 if __name__ == "__main__":

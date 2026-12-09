@@ -125,8 +125,52 @@ def extract_archive(archive_path, destination, max_bytes, max_files):
         raise ArchiveError("invalid") from None
 
 
+def reserved_rename(source, target):
+    """Reserve a new destination before ordinary rename on older filesystems.
+
+    An empty reservation can briefly be visible. Competing downloads cannot
+    reserve the same name, and rename cannot replace a nonempty directory,
+    file, or symlink. Never recursively remove a reservation after a failure.
+    """
+    source, target = Path(source), Path(target)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent = os.open(target.parent, flags)
+    reservation = None
+    reserved = None
+    try:
+        try:
+            os.mkdir(target.name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            raise ArchiveError("exists") from None
+        reservation = os.open(target.name, flags, dir_fd=parent)
+        reserved = os.fstat(reservation)
+        try:
+            if os.listdir(reservation):
+                raise ArchiveError("exists")
+            current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (reserved.st_dev, reserved.st_ino):
+                raise ArchiveError("exists")
+            source_parent = os.open(source.parent, flags)
+            try:
+                os.rename(source.name, target.name, src_dir_fd=source_parent, dst_dir_fd=parent)
+            finally:
+                os.close(source_parent)
+        except BaseException:
+            try:
+                current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (reserved.st_dev, reserved.st_ino):
+                    os.rmdir(target.name, dir_fd=parent)
+            except OSError:
+                pass  # Preserve anything concurrently added or substituted.
+            raise
+    finally:
+        if reservation is not None:
+            os.close(reservation)
+        os.close(parent)
+
+
 def publish_directory(source, target):
-    """Atomically rename without replacing an existing file or directory."""
+    """Publish without overwriting data; reserve first if no-replace is unsupported."""
     library = ctypes.CDLL(None, use_errno=True)
     if hasattr(library, "renameat2"):
         rename = library.renameat2
@@ -139,7 +183,15 @@ def publish_directory(source, target):
         rename.restype = ctypes.c_int
         result = rename(os.fsencode(source), os.fsencode(target), 4)
     else:
-        raise ArchiveError("platform")
+        result = -1
+        ctypes.set_errno(errno.ENOSYS)
     if result:
-        reason = "exists" if ctypes.get_errno() in (errno.EEXIST, errno.ENOTEMPTY) else "publish"
+        failure = ctypes.get_errno()
+        if failure in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            try:
+                reserved_rename(source, target)
+                return
+            except OSError:
+                raise ArchiveError("publish") from None
+        reason = "exists" if failure in (errno.EEXIST, errno.ENOTEMPTY) else "publish"
         raise ArchiveError(reason)

@@ -313,6 +313,13 @@ function mockRuntime(data = fixture()) {
             assert.equal(region, 'us-east-2');
             initializedProjects.push(projectId);
         },
+        issueDatasetToken: async (identity, expiration) => {
+            assert.equal(identity.taskId, data.task._id);
+            assert.equal(identity.projectId, data.project._id);
+            assert.equal(identity.userId, data.task.user_id);
+            assert.ok(expiration instanceof Date);
+            return 'header.datasetCapability.signature';
+        },
     };
 }
 
@@ -328,6 +335,7 @@ test('issuer validates authorization before STS and produces only short-lived cr
     assert.equal(result.Region, 'us-east-2');
     assert.equal(result.SessionToken, 'test-session');
     assert.ok(Date.parse(result.Expiration) > Date.now());
+    assert.equal(result.DatasetToken, 'header.datasetCapability.signature');
     assert.deepEqual(runtime.initializedProjects, [PROJECT]);
 });
 
@@ -398,6 +406,15 @@ test('issuer does not return credentials if authorized archive initialization fa
         });
     };
     await assert.rejects(issueCredentials(TASK, runtime), { code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED' });
+    assert.equal(runtime.requests.length, 1);
+});
+
+test('dataset capability signing failure aborts the credential envelope without exposing a key', async () => {
+    const runtime = mockRuntime();
+    runtime.issueDatasetToken = async () => {
+        throw Object.assign(new Error('INVALID_DATASET_CAPABILITY'), { code: 'INVALID_DATASET_CAPABILITY' });
+    };
+    await assert.rejects(issueCredentials(TASK, runtime), { code: 'INVALID_DATASET_CAPABILITY' });
     assert.equal(runtime.requests.length, 1);
 });
 

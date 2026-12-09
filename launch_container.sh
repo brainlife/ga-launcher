@@ -38,6 +38,10 @@ if [ -d "/mnt/secondary/$group_id" ]; then
     input_mount=(-v "/mnt/secondary/$group_id:/input:ro,shared" -v "/mnt/secondary/$group_id:/notebook/input:ro,shared")
 fi
 
+notebook_env=()
+if [ "${BRAINLIFE_DATA_ACCESS:-}" = '1' ]; then
+    notebook_env=(-e 'PYTHONPATH=/opt/brainlife')
+fi
 s3_mount=()
 if [ "${BRAINLIFE_SCOPED_S3:-}" = "1" ]; then
     printf '%s\n' 'preparing authenticated S3 storage' > startup.pending
@@ -123,6 +127,7 @@ docker run \
     -v "$(pwd)/notebook:/notebook" \
     -v "$(pwd)/jupyter_notebook_config.py:/etc/jupyter/jupyter_notebook_config.py" \
     -e "PROJECT_ID=$project_id" \
+    "${notebook_env[@]}" \
     "${input_mount[@]}" \
     "${s3_mount[@]}" \
     "${dandi_mount[@]}" \

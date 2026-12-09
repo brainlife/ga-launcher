@@ -14,6 +14,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import notebook_access
+
 
 ROOT = Path("/var/lib/brainlife-ga")
 WORK_ROOT = Path("/mnt/export/prod-ga/workdir")
@@ -69,7 +72,8 @@ def validate_metadata(value):
 
 
 def validate_issuer(value, now):
-    if not isinstance(value, dict) or set(value) != PUBLIC_FIELDS | PRIVATE_FIELDS:
+    if (not isinstance(value, dict)
+            or set(value) not in (PUBLIC_FIELDS | PRIVATE_FIELDS, PUBLIC_FIELDS | PRIVATE_FIELDS | {'DatasetToken'})):
         raise StorageError("invalid credential envelope")
     metadata = validate_metadata({key: value[key] for key in PUBLIC_FIELDS})
     remaining = metadata["Expiration"] - now
@@ -209,6 +213,7 @@ class Store:
 
     def receive(self, envelope):
         metadata, credentials = validate_issuer(envelope, time.time())
+        access = notebook_access.validate(envelope['DatasetToken'], metadata) if 'DatasetToken' in envelope else None
         task_id = metadata["TaskId"]
         with self.task_lock(task_id, time.monotonic() + 20), self.directory("credentials") as directory:
             try:
@@ -217,6 +222,8 @@ class Store:
                 previous = None
             if previous and any(previous[key] != metadata[key] for key in PUBLIC_FIELDS - {"Expiration"}):
                 raise StorageError("existing task storage identity cannot be changed")
+            if access is not None:
+                notebook_access.receive(self, metadata, access)
             self.atomic_write(directory, task_id, credentials)
             self.atomic_write(directory, task_id + ".json", json.dumps(metadata, separators=(",", ":")).encode())
         return {"task_id": task_id, "expiration": iso_expiration(metadata["Expiration"])}
@@ -236,6 +243,8 @@ class Store:
             raise StorageError("invalid authorized task list")
         allowed, candidates, revoked = set(active), set(), []
         deadline = time.monotonic() + 20
+        with self.directory('notebooks') as notebooks:
+            candidates.update(name for name in os.listdir(notebooks) if object_id(name))
         with self.directory("credentials") as directory:
             for name in os.listdir(directory):
                 task_id = name[:-5] if name.endswith(".json") else name
@@ -246,6 +255,7 @@ class Store:
                     for name in [task_id, task_id + ".json"]:
                         if self.inspect_existing(directory, name) is not None:
                             os.unlink(name, dir_fd=directory)
+                    notebook_access.revoke(self, task_id)
                     revoked.append(task_id)
             os.fsync(directory)
         return {"revoked": revoked}
@@ -262,6 +272,10 @@ def mount_specifications(metadata, root):
         {"source": str(base / "cmc"), "mountpoint": "/mnt/s3/CMC", "readonly": True,
          "bucket_path": "apex-connects:/CMC", "signed": False},
     ]
+
+
+def all_specifications(metadata, store):
+    return mount_specifications(metadata, store.root) + notebook_access.specifications(store, metadata)
 
 
 class MountHelper:
@@ -376,7 +390,8 @@ class MountHelper:
                     mounts = mount_specifications(metadata, self.store.root)
                     for specification in mounts:
                         self.mount_one(specification, task_id, deadline)
-                    return {"mounts": [{key: item[key] for key in ["source", "mountpoint", "readonly"]} for item in mounts]}
+                    return {"mounts": [{key: item[key] for key in ["source", "mountpoint", "readonly"]}
+                                       for item in all_specifications(metadata, self.store)]}
             if time.monotonic() >= deadline:
                 raise StorageError("timed out waiting for authorized task credentials")
             time.sleep(1)

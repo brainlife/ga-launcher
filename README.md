@@ -81,8 +81,46 @@ retains read-only archive access. Empty projects can therefore start normally.
 
 The S3 archive mount contains that project's S3 objects. `/input` and
 `/notebook/input` contain group-analysis secondary outputs when available. Other
-primary archive backends are served by Warehouse's authenticated dataset-download
-API; these mounts do not automatically provide a unified primary archive view.
+primary archive backends are available through the notebook download helper.
+
+## Download archived datasets
+
+Open `Brainlife Dataset Downloads.ipynb` in the notebook, or run:
+
+```python
+import sys
+if '/opt/brainlife' not in sys.path:
+    sys.path.insert(0, '/opt/brainlife')
+import brainlife_data as data
+
+page = data.datasets()  # This notebook's project, up to 100 datasets.
+page['datasets']
+# data.download('DATASET_ID', directory='data')
+```
+
+Use `data.datasets(cursor=page['next_cursor'])` when `next_cursor` is not `None`.
+Downloads use Warehouse's configured archive backend and safely extract tar,
+gzip, or ZIP into `data/<dataset-id>/`. Existing destinations are preserved.
+Each download defaults to 20 GiB downloaded and extracted, and 100,000 entries;
+increase `max_download_bytes`, `max_extracted_bytes`, or `max_files` explicitly
+when needed. External providers without an archive-download handler return a
+clear unsupported-backend error.
+
+The read-only `/opt/brainlife` helper reads a renewable capability from the
+separate read-only `/run/brainlife` directory. It never receives STS credentials
+or a general user/service JWT. Warehouse accepts the capability only at
+`/ga/datasets`, rechecks live task/project membership and agreements per request,
+and restricts both listing and downloads to that project. Revocation removes the
+capability file; active requests are authorized when they start.
+
+Install `dataset_capability.js` alongside the issuer, and `notebook_access.py`
+alongside the GA host helpers. Install `brainlife_data.py` and
+`archive_download.py` under `/usr/local/lib/brainlife-ga/notebook/` as root-owned,
+non-writable library files. Deploy Warehouse's `ga-datasets` route and narrow
+dispatcher export, then refresh existing sessions and enable resource environment
+`BRAINLIFE_DATA_ACCESS=1`. Existing notebooks can receive these directory mounts
+without restarting their kernels; future notebooks include the helper on
+`PYTHONPATH` automatically.
 
 | Host | Installed files |
 | --- | --- |

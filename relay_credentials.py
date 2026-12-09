@@ -12,6 +12,7 @@ import time
 
 
 TASK_ID = re.compile(r"[a-f0-9]{24}\Z")
+JWT_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
 RESOURCE_ID = "5eda7efa529ab419cc850874"
 REGION = "us-east-2"
 REFRESH_BELOW_SECONDS = 5400
@@ -109,8 +110,12 @@ def credential_payload(text, task_id, now):
         "Version", "AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration",
         "TaskId", "ResourceId", "ProjectId", "InstanceId", "Region",
     }
-    if not isinstance(credentials, dict) or set(credentials) != fields:
+    if not isinstance(credentials, dict) or set(credentials) not in (fields, fields | {"DatasetToken"}):
         raise RelayError("invalid credential response")
+    if "DatasetToken" in credentials:
+        token = credentials["DatasetToken"]
+        if not isinstance(token, str) or len(token) > 8192 or JWT_SHAPE.fullmatch(token) is None:
+            raise RelayError("invalid dataset capability")
     if (
         type(credentials.get("Version")) is not int
         or credentials.get("Version") != 1

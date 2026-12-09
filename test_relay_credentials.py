@@ -102,6 +102,29 @@ class RelayTests(unittest.TestCase):
                 self.assertTrue(result)
                 self.assertEqual(any(call[0][-1] == TASK for call in runner.calls), expected)
 
+    def test_dataset_capability_is_optional_and_transmitted_only_on_receive_stdin(self):
+        runner = FakeRunner()
+        capability = "header.projectCapability.signature"
+        runner.responses[TASK] = json.dumps({**credentials(), "DatasetToken": capability})
+        result, messages = self.run_scan(runner)
+        self.assertTrue(result)
+        self.assertEqual(json.loads(runner.calls[-1][1])["DatasetToken"], capability)
+        self.assertNotIn(capability, " ".join(messages))
+        for command, payload, _ in runner.calls:
+            self.assertNotIn(capability, repr(command))
+            if command[-1] != relay.HELPER + "receive":
+                self.assertNotIn(capability, payload or "")
+
+    def test_malformed_or_oversized_dataset_capability_is_never_delivered(self):
+        for token in [None, "", "TOKEN", "a.b", "a.b.c.d", "a.b.c\n", "a." + "b" * 8192 + ".c", 17]:
+            with self.subTest(token_type=type(token).__name__):
+                runner = FakeRunner()
+                runner.responses[TASK] = json.dumps({**credentials(), "DatasetToken": token})
+                result, messages = self.run_scan(runner)
+                self.assertFalse(result)
+                self.assertEqual(len(runner.calls), 4)
+                self.assertTrue(any("credential validation" in message for message in messages))
+
     def test_complete_empty_list_revokes_existing_credentials_without_minting(self):
         runner = FakeRunner(tasks=[], status={TASK: timestamp(NOW + 7200)})
         result, _ = self.run_scan(runner)

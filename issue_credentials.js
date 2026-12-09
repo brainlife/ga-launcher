@@ -2,6 +2,7 @@
 'use strict';
 
 const { createRequire } = require('node:module');
+const { issueDatasetToken } = require('./dataset_capability');
 const {
     TRUSTED_RESOURCE,
     ACTIVE_STATUSES,
@@ -38,6 +39,7 @@ function safeCode(error) {
         'OUTPUT_PREFIX_INITIALIZATION_FAILED',
         'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
         'INVALID_ARGUMENTS',
+        'INVALID_DATASET_CAPABILITY',
     ];
     return codes.includes(error?.code) ? error.code : 'ISSUANCE_FAILED';
 }
@@ -70,6 +72,7 @@ async function issueCredentials(taskId, runtime) {
         throw Object.assign(new Error('INVALID_STS_RESPONSE'), { code: 'INVALID_STS_RESPONSE' });
     await runtime.ensureOutputPrefix(identity.taskId, credentials, region);
     await runtime.ensureArchivePrefix(identity.projectId, credentials, region);
+    const datasetToken = await runtime.issueDatasetToken(identity, expiration);
     return {
         Version: 1,
         AccessKeyId: credentials.AccessKeyId,
@@ -81,6 +84,7 @@ async function issueCredentials(taskId, runtime) {
         ResourceId: TRUSTED_RESOURCE.id,
         ProjectId: identity.projectId,
         Region: region,
+        DatasetToken: datasetToken,
     };
 }
 
@@ -184,10 +188,11 @@ async function listEligibleTasks(runtime) {
     return [...new Set(ids)].sort();
 }
 
-async function productionRuntime() {
+async function productionRuntime({ reuseDatabase = false } = {}) {
     const requireApp = createRequire('/app/package.json');
     const axios = requireApp('axios');
     const AWS = requireApp('aws-sdk');
+    const jwt = requireApp('jsonwebtoken');
     const config = require('/app/api/config');
     const db = require('/app/api/models');
     const common = require('/app/api/common');
@@ -198,14 +203,16 @@ async function productionRuntime() {
     const amaretti = config.amaretti.api.replace(/\/+$/, '');
     const auth = config.auth.api.replace(/\/+$/, '');
     const get = async (url, params) => (await axios.get(url, { headers, params, timeout: 15000 })).data;
-    try {
-        await new Promise((resolve, reject) => db.init((error) => (error ? reject(error) : resolve())));
-    } catch (error) {
-        await new Promise((resolve) => db.disconnect(resolve));
-        throw error;
+    if (!reuseDatabase) {
+        try {
+            await new Promise((resolve, reject) => db.init((error) => (error ? reject(error) : resolve())));
+        } catch (error) {
+            await new Promise((resolve) => db.disconnect(resolve));
+            throw error;
+        }
     }
     return {
-        close: () => new Promise((resolve) => db.disconnect(resolve)),
+        close: () => (reuseDatabase ? Promise.resolve() : new Promise((resolve) => db.disconnect(resolve))),
         getTask: (id) => get(`${amaretti}/task/${id}`),
         getResource: async () => {
             const response = await get(`${amaretti}/resource`, {
@@ -290,6 +297,8 @@ async function productionRuntime() {
                 (options) => new AWS.S3(options),
                 () => s3.getCredentials('brainlife')
             ),
+        issueDatasetToken: (identity, expiration) =>
+            issueDatasetToken(identity, expiration, config.warehouse.private_key, jwt),
         reportDenied: (id, code) => {
             if (typeof id === 'string' && /^[a-f0-9]{24}$/.test(id)) {
                 process.stderr.write(`credential refresh skipped ${id}: ${code}\n`);
@@ -327,4 +336,12 @@ async function main(args) {
 }
 
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { issueCredentials, listEligibleTasks, safeCode, ensureOutputPrefix, ensureArchivePrefix };
+module.exports = {
+    issueCredentials,
+    listEligibleTasks,
+    safeCode,
+    ensureOutputPrefix,
+    ensureArchivePrefix,
+    loadAuthorization,
+    productionRuntime,
+};

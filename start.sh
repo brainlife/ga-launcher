@@ -97,6 +97,10 @@ if [ ! -d notebook ]; then
   cp config.json notebook
 fi
 
+if [ "${BRAINLIFE_DATA_ACCESS:-}" = '1' ] && [ -f 'Brainlife Dataset Downloads.ipynb' ]; then
+    cp -n 'Brainlife Dataset Downloads.ipynb' notebook/
+fi
+
 # Connection metadata is ready before the detached startup worker begins.
 cat <<EOF > container.json
 {

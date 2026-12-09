@@ -113,9 +113,10 @@ def eligible_tasks(store):
     return result
 
 
-def validated_mounts(metadata, result, root):
+def validated_mounts(metadata, result, root, notebook_specs=()):
     expected = [{key: spec[key] for key in ("source", "mountpoint", "readonly")}
                 for spec in storage.mount_specifications(metadata, root)]
+    expected.extend(notebook_specs)
     if not isinstance(result, dict) or not isinstance(result.get("mounts"), list):
         raise AttachmentError("invalid managed mount response")
     actual = result["mounts"]
@@ -194,7 +195,8 @@ class PinnedContainer:
 
     def destination(self, path):
         parts = Path(path).parts
-        if parts[:3] != ("/", "mnt", "s3") or any(part in (".", "..") for part in parts):
+        if ((parts[:3] != ("/", "mnt", "s3") and path not in ('/opt/brainlife', '/run/brainlife'))
+                or any(part in (".", "..") for part in parts)):
             raise AttachmentError("invalid notebook mount destination")
         parent = self.root
         for part in parts[1:]:
@@ -207,30 +209,38 @@ class PinnedContainer:
             parent = self.keep(descriptor)
         return parent
 
+    def source(self, path):
+        descriptor = self.keep(os.open('/', os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC))
+        parts = Path(path).parts
+        if not Path(path).is_absolute() or any(part in ('.', '..') for part in parts):
+            raise AttachmentError('invalid managed source')
+        for part in parts[1:]:
+            checked_directory(descriptor)
+            descriptor = self.keep(os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                           dir_fd=descriptor))
+        return descriptor
+
     def plan(self, store, task_id, specifications):
         result = []
-        with store.directory("mounts", task_id) as directory:
-            for specification in specifications:
-                source = self.keep(os.open(Path(specification["source"]).name,
-                                           os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                           dir_fd=directory))
-                destination = self.destination(specification["mountpoint"])
-                target = specification["mountpoint"]
-                docker_mount = next((item for item in self.container["mounts"]
-                                     if isinstance(item, dict) and item.get("Destination") == target), None)
-                mounted = target in self.mounts
-                empty = None
-                if not mounted:
-                    checked_directory(destination)
-                    readable = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=destination)
-                    try:
-                        empty = not os.listdir(readable)
-                    finally:
-                        os.close(readable)
-                action = attachment_action(specification, os.fstat(source), os.fstat(destination),
-                                           mounted, self.mounts.get(target), docker_mount, empty)
-                result.append({"source": source, "destination": destination,
-                               "readonly": specification["readonly"], "action": action})
+        for specification in specifications:
+            source = self.source(specification['source'])
+            destination = self.destination(specification["mountpoint"])
+            target = specification["mountpoint"]
+            docker_mount = next((item for item in self.container["mounts"]
+                                 if isinstance(item, dict) and item.get("Destination") == target), None)
+            mounted = target in self.mounts
+            empty = None
+            if not mounted:
+                checked_directory(destination)
+                readable = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=destination)
+                try:
+                    empty = not os.listdir(readable)
+                finally:
+                    os.close(readable)
+            action = attachment_action(specification, os.fstat(source), os.fstat(destination),
+                                       mounted, self.mounts.get(target), docker_mount, empty)
+            result.append({"source": source, "destination": destination,
+                           "readonly": specification["readonly"], "action": action})
         return result
 
 
@@ -361,7 +371,8 @@ class Attacher:
         response = self.helper.mount(task_id, workdir)
         with self.store.task_lock(task_id, time.monotonic() + 15):
             metadata = authorized_metadata(self.store, task_id)
-            specifications = validated_mounts(metadata, response, self.store.root)
+            specifications = validated_mounts(metadata, response, self.store.root,
+                                               storage.notebook_access.specifications(self.store, metadata))
             container = self.docker.inspect(identifier, task_id)
             with self.pin(container) as pinned:
                 plans = pinned.plan(self.store, task_id, specifications)

@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const { ensureOutputPrefix, ensureArchivePrefix } = require('./issue_credentials');
 
 const TASK = '6aeb6b44ec3e8eb8acc81afc';
@@ -211,4 +213,49 @@ test('invalid project paths never construct a client or load server storage cred
     });
     assert.equal(mock.options.length, 0);
     assert.equal(mock.sourceReads(), 0);
+});
+
+test('the Warehouse route reuses its database without initializing or disconnecting the server connection', async () => {
+    let initialized = 0;
+    let disconnected = 0;
+    const modules = {
+        './credential_policy': require('./credential_policy'),
+        './dataset_capability': require('./dataset_capability'),
+        '/app/api/config': {
+            warehouse: { jwt: 'test-service-token' },
+            amaretti: { api: 'http://amaretti' },
+            auth: { api: 'http://auth' },
+        },
+        '/app/api/models': {
+            init: (callback) => {
+                initialized++;
+                callback();
+            },
+            disconnect: (callback) => {
+                disconnected++;
+                callback();
+            },
+        },
+        '/app/api/common': {},
+        '/app/api/lib/s3': {},
+        axios: {},
+        'aws-sdk': {},
+        jsonwebtoken: {},
+        mongoose: { set: () => {} },
+    };
+    const load = (name) => {
+        if (name === 'node:module') return { createRequire: () => load };
+        if (!Object.hasOwn(modules, name)) throw new Error('Unexpected dependency: ' + name);
+        return modules[name];
+    };
+    const module = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(require.resolve('./issue_credentials'), 'utf8'), { require: load, module });
+    const runtime = await module.exports.productionRuntime({ reuseDatabase: true });
+    assert.equal(initialized, 0);
+    await runtime.close();
+    assert.equal(disconnected, 0);
+    const standalone = await module.exports.productionRuntime();
+    assert.equal(initialized, 1);
+    await standalone.close();
+    assert.equal(disconnected, 1);
 });

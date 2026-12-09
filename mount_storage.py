@@ -46,6 +46,14 @@ def docker_arguments(metadata, task_id, project_id):
         f"/mnt/s3/tasks/{task_id}": (f"{MOUNT_ROOT}/{task_id}/output", False),
         "/mnt/s3/CMC": (f"{MOUNT_ROOT}/{task_id}/cmc", True),
     }
+    access_targets = {'/opt/brainlife', '/run/brainlife'}
+    has_access = any(isinstance(mount, dict) and mount.get('mountpoint') in access_targets
+                     for mount in metadata['mounts'])
+    if has_access or os.environ.get('BRAINLIFE_DATA_ACCESS') == '1':
+        expected.update({
+            '/opt/brainlife': ('/usr/local/lib/brainlife-ga/notebook', True),
+            '/run/brainlife': (f'/var/lib/brainlife-ga/notebooks/{task_id}', True),
+        })
     arguments = []
     seen = set()
     for mount in metadata["mounts"]:

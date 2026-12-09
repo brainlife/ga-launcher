@@ -1,0 +1,19 @@
+[Unit]
+Description=Restore authorized Brainlife GA notebook mounts
+After=network-online.target docker.service
+Wants=network-online.target
+RequiresMountsFor=/mnt/export
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/brainlife-ga/attach_mounts.py --all
+# s3fs daemons serve live notebooks after this periodic reconciliation exits.
+# Stop only the reconciler; control-group would abort every mount it created.
+KillMode=process
+# Keep the unit inactive between runs so OnUnitInactiveSec can trigger it again.
+RemainAfterExit=no
+UMask=0077
+TimeoutStartSec=240
+NoNewPrivileges=yes
+# Mounts must be created in the host namespace for Docker to see them.
+# Do not enable PrivateTmp, PrivateMounts, or ProtectSystem for this unit.

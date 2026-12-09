@@ -5,6 +5,33 @@
 #return code 2 = failed
 #return code 3 = unknown (retry later)
 
+if [ -f startup.failed ]; then
+    echo "notebook startup failed; see startup.log and pull.log"
+    exit 2
+fi
+
+if [ -f startup.pending ]; then
+    if [ -f startup.cancelled ]; then
+        echo "notebook startup cancelled"
+        exit 1
+    fi
+    if [ -s startup.pid ]; then
+        read -r worker_generation worker_pid < startup.pid
+        if [ "$worker_generation" = "$(cat startup.generation 2>/dev/null)" ]; then
+            if ! [[ "$worker_pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$worker_pid" 2>/dev/null; then
+                echo "notebook startup worker exited; see startup.log"
+                exit 2
+            fi
+        fi
+    fi
+    case "$(cat startup.pending)" in
+        'preparing authenticated S3 storage') echo "preparing authenticated S3 storage" ;;
+        'starting notebook container') echo "starting notebook container" ;;
+        *) echo "preparing notebook startup" ;;
+    esac
+    exit 0
+fi
+
 if [ ! -s container.id ]; then
     if [ -f pull.log ]; then
 	    tail -1 pull.log

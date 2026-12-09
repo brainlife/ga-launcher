@@ -1,10 +1,14 @@
 #!/bin/bash
 
-set -x
+# A detached startup worker may still be waiting for scoped credentials. It
+# checks this marker before launch and also cleans up an in-flight Docker create.
+touch startup.cancelled
 
-id=$(cat container.id)
-docker stop $id
-docker rm $id
+if [ -s container.id ]; then
+    id=$(cat container.id)
+    docker stop "$id"
+    docker rm "$id"
+fi
 
 #unmount the DANDI FUSE mount so dandifs.py exits (best-effort)
 [ -z "$TASK_ID" ] && TASK_ID="debug"

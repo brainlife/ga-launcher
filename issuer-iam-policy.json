@@ -1,0 +1,11 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowScopedGaFederation",
+            "Effect": "Allow",
+            "Action": "sts:GetFederationToken",
+            "Resource": "arn:aws:sts::254319122668:federated-user/ga-*"
+        }
+    ]
+}

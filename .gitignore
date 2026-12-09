@@ -5,3 +5,5 @@ container.id
 inspect.json
 container.json
 home
+__pycache__/
+*.pyc

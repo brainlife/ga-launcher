@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    'sudo -n /usr/local/sbin/brainlife-ga-credentials receive') operation=receive ;;
+    'sudo -n /usr/local/sbin/brainlife-ga-credentials status') operation=status ;;
+    'sudo -n /usr/local/sbin/brainlife-ga-credentials sync-active') operation=sync-active ;;
+    *) exit 2 ;;
+esac
+exec /usr/bin/sudo -n /usr/local/sbin/brainlife-ga-credentials "$operation"

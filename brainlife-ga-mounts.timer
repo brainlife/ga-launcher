@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Brainlife GA notebook mount recovery
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=brainlife-ga-mounts.service
+
+[Install]
+WantedBy=timers.target

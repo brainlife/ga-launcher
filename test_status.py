@@ -156,6 +156,36 @@ sys.exit(int(os.environ["MOCK_CURL_EXIT"]))
         self.assertEqual(result.returncode, 3)
         self.assertEqual(result.stdout, "invalid notebook connection metadata\n")
 
+    def test_storage_preparation_is_reported_before_inspecting_old_container(self):
+        (self.root / "startup.pending").write_text("preparing authenticated S3 storage\n")
+        self.environment["MOCK_DOCKER_EXIT"] = "1"
+        result = self.run_status()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "preparing authenticated S3 storage\n")
+        self.assertFalse((self.root / "curl-args.json").exists())
+
+    def test_startup_failure_is_terminal_and_does_not_echo_file_contents(self):
+        (self.root / "startup.failed").write_text("must-not-appear\n")
+        result = self.run_status()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("notebook startup failed", result.stdout)
+        self.assertNotIn("must-not-appear", result.stdout)
+
+    def test_cancelled_pending_startup_is_finished(self):
+        (self.root / "startup.pending").write_text("preparing notebook startup\n")
+        (self.root / "startup.cancelled").touch()
+        result = self.run_status()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "notebook startup cancelled\n")
+
+    def test_exited_startup_worker_is_reported_as_failure(self):
+        (self.root / "startup.pending").write_text("preparing authenticated S3 storage\n")
+        (self.root / "startup.generation").write_text("generation-one\n")
+        (self.root / "startup.pid").write_text("generation-one 2147483647\n")
+        result = self.run_status()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "notebook startup worker exited; see startup.log\n")
+
 
 if __name__ == "__main__":
     if not shutil.which("jq"):

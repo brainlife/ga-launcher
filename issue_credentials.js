@@ -36,6 +36,7 @@ function safeCode(error) {
         'INVALID_STS_RESPONSE',
         'UNSUPPORTED_ISSUER_CREDENTIALS',
         'OUTPUT_PREFIX_INITIALIZATION_FAILED',
+        'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
         'INVALID_ARGUMENTS',
     ];
     return codes.includes(error?.code) ? error.code : 'ISSUANCE_FAILED';
@@ -68,6 +69,7 @@ async function issueCredentials(taskId, runtime) {
     )
         throw Object.assign(new Error('INVALID_STS_RESPONSE'), { code: 'INVALID_STS_RESPONSE' });
     await runtime.ensureOutputPrefix(identity.taskId, credentials, region);
+    await runtime.ensureArchivePrefix(identity.projectId, credentials, region);
     return {
         Version: 1,
         AccessKeyId: credentials.AccessKeyId,
@@ -93,9 +95,13 @@ async function ensureOutputPrefix(taskId, credentials, region, createClient) {
         httpOptions: { connectTimeout: 5000, timeout: 15000 },
         maxRetries: 0,
     });
+    await createDirectoryMarker(client, `tasks/${taskId}/`, 'OUTPUT_PREFIX_INITIALIZATION_FAILED');
+}
+
+async function createDirectoryMarker(client, key, errorCode) {
     const request = client.putObject({
         Bucket: 'brainlife',
-        Key: `tasks/${taskId}/`,
+        Key: key,
         Body: '',
         ContentLength: 0,
         ContentType: 'application/x-directory',
@@ -110,8 +116,51 @@ async function ensureOutputPrefix(taskId, credentials, region, createClient) {
     } catch (error) {
         // A pre-existing marker (including a concurrent create) stays untouched.
         if (error.statusCode === 412 || (!error.statusCode && error.code === 'PreconditionFailed')) return;
-        throw Object.assign(new Error('OUTPUT_PREFIX_INITIALIZATION_FAILED'), {
-            code: 'OUTPUT_PREFIX_INITIALIZATION_FAILED',
+        throw Object.assign(new Error(errorCode), { code: errorCode });
+    }
+}
+
+async function ensureArchivePrefix(projectId, credentials, region, createClient, getStorageCredentials) {
+    requireId(projectId, 'INVALID_PROJECT_ID');
+    const prefix = `archive/${projectId}/`;
+    try {
+        const reader = createClient({
+            accessKeyId: credentials.AccessKeyId,
+            secretAccessKey: credentials.SecretAccessKey,
+            sessionToken: credentials.SessionToken,
+            region,
+            signatureVersion: 'v4',
+            httpOptions: { connectTimeout: 5000, timeout: 15000 },
+            maxRetries: 0,
+        });
+        const listing = await reader.listObjectsV2({ Bucket: 'brainlife', Prefix: prefix, MaxKeys: 1 }).promise();
+        if (Array.isArray(listing?.Contents) && listing.Contents.length > 0) return;
+        // Only a confirmed empty listing permits server-side directory initialization.
+        if (
+            listing?.KeyCount !== 0 ||
+            listing.IsTruncated !== false ||
+            (listing.Contents !== undefined && !Array.isArray(listing.Contents))
+        ) {
+            throw new Error('Invalid archive listing');
+        }
+        const source = getStorageCredentials();
+        if (!source?.accessKeyId || !source.secretAccessKey || source.sessionToken) {
+            throw new Error('Unsupported storage credentials');
+        }
+        // This marker is initialized by the API, after project authorization.
+        // The job session remains read-only for its project archive.
+        const writer = createClient({
+            accessKeyId: source.accessKeyId,
+            secretAccessKey: source.secretAccessKey,
+            region,
+            signatureVersion: 'v4',
+            httpOptions: { connectTimeout: 5000, timeout: 15000 },
+            maxRetries: 0,
+        });
+        await createDirectoryMarker(writer, prefix, 'ARCHIVE_PREFIX_INITIALIZATION_FAILED');
+    } catch {
+        throw Object.assign(new Error('ARCHIVE_PREFIX_INITIALIZATION_FAILED'), {
+            code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
         });
     }
 }
@@ -233,6 +282,14 @@ async function productionRuntime() {
         },
         ensureOutputPrefix: (taskId, credentials, region) =>
             ensureOutputPrefix(taskId, credentials, region, (options) => new AWS.S3(options)),
+        ensureArchivePrefix: (projectId, credentials, region) =>
+            ensureArchivePrefix(
+                projectId,
+                credentials,
+                region,
+                (options) => new AWS.S3(options),
+                () => s3.getCredentials('brainlife')
+            ),
         reportDenied: (id, code) => {
             if (typeof id === 'string' && /^[a-f0-9]{24}$/.test(id)) {
                 process.stderr.write(`credential refresh skipped ${id}: ${code}\n`);
@@ -270,4 +327,4 @@ async function main(args) {
 }
 
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { issueCredentials, listEligibleTasks, safeCode, ensureOutputPrefix };
+module.exports = { issueCredentials, listEligibleTasks, safeCode, ensureOutputPrefix, ensureArchivePrefix };

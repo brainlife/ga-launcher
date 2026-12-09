@@ -35,6 +35,16 @@ class MountStorageTests(unittest.TestCase):
         self.workdir.mkdir(parents=True)
         (self.workdir / "config.json").write_text(json.dumps({"project": {"_id": PROJECT_ID}}))
 
+    def invoke(self, response):
+        kwargs = {"side_effect": response} if isinstance(response, Exception) else {"return_value": response}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"TASK_ID": TASK_ID}), \
+                patch.object(mount_storage.Path, "cwd", return_value=self.workdir), \
+                patch.object(mount_storage.subprocess, "run", **kwargs), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = mount_storage.main()
+        return result, stdout.getvalue(), stderr.getvalue()
+
     def test_expected_mounts_produce_separate_safe_docker_arguments(self):
         arguments = mount_storage.docker_arguments(metadata(), TASK_ID, PROJECT_ID)
         self.assertEqual(arguments[::2], ["--volume"] * 3)
@@ -106,17 +116,52 @@ class MountStorageTests(unittest.TestCase):
         ]
         for failure in failures:
             with self.subTest(failure=type(failure).__name__):
-                kwargs = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
-                stdout, stderr = io.StringIO(), io.StringIO()
-                with patch.dict(os.environ, {"TASK_ID": TASK_ID}), \
-                        patch.object(mount_storage.Path, "cwd", return_value=self.workdir), \
-                        patch.object(mount_storage.subprocess, "run", **kwargs), \
-                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    result = mount_storage.main()
+                result, stdout, stderr = self.invoke(failure)
                 self.assertEqual(result, 1)
-                self.assertEqual(stdout.getvalue(), "")
-                self.assertIn("authenticated storage setup failed", stderr.getvalue())
-                self.assertNotIn(secret, stderr.getvalue())
+                self.assertEqual(stdout, "")
+                self.assertIn("authenticated storage setup failed", stderr)
+                self.assertNotIn(secret, stderr)
+
+    def test_exact_helper_failures_produce_specific_safe_reasons(self):
+        cases = [
+            ("timed out waiting for authorized task credentials", "timed out waiting for task credentials"),
+            ("S3 mount could not be established", "could not mount S3 storage"),
+            ("S3 mount did not become available", "S3 storage did not become ready"),
+            ("S3 mount is not responding; check storage initialization", "S3 storage did not become ready"),
+            ("S3 mount disappeared during storage initialization", "S3 storage did not become ready"),
+            ("S3 mount did not respond before the storage deadline", "storage setup timed out"),
+            ("storage setup timed out", "storage setup timed out"),
+            ("storage operation timed out", "storage setup timed out"),
+        ]
+        for message, reason in cases:
+            for ending in ["", "\n"]:
+                with self.subTest(message=message, ending=ending):
+                    result, stdout, stderr = self.invoke(subprocess.CompletedProcess([], 1, "", message + ending))
+                    self.assertEqual(result, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(stderr, f"authenticated storage setup failed: {reason}; contact the resource administrator\n")
+
+    def test_known_message_with_extra_content_remains_generic(self):
+        secret = "sensitive-session-token"
+        for message in mount_storage.HELPER_FAILURES:
+            for altered in [secret + message, message + secret, secret + "\n" + message,
+                            message + "\n" + secret, " " + message, message + " \n", message + "\n\n"]:
+                with self.subTest(message=message, altered=altered):
+                    result, stdout, stderr = self.invoke(subprocess.CompletedProcess([], 1, "", altered))
+                    self.assertEqual(result, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(stderr, "authenticated storage setup failed; contact the resource administrator\n")
+            result, stdout, stderr = self.invoke(subprocess.CompletedProcess([], 1, secret, message + "\n"))
+            self.assertEqual(result, 1)
+            self.assertEqual(stdout, "")
+            self.assertEqual(stderr, "authenticated storage setup failed; contact the resource administrator\n")
+
+    def test_captured_timeout_has_safe_timeout_reason(self):
+        result, stdout, stderr = self.invoke(subprocess.TimeoutExpired(
+            "helper", 135, output="sensitive-session-token", stderr="sensitive-access-key"))
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "authenticated storage setup failed: storage setup timed out; contact the resource administrator\n")
 
 
 if __name__ == "__main__":

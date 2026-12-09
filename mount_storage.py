@@ -12,6 +12,29 @@ import sys
 HELPER = "/usr/local/sbin/brainlife-ga-mounts"
 MOUNT_ROOT = "/var/lib/brainlife-ga/mounts"
 OBJECT_ID = re.compile(r"[a-f0-9]{24}\Z")
+HELPER_FAILURES = {
+    "timed out waiting for authorized task credentials": "credentials",
+    "S3 mount could not be established": "mount",
+    "S3 mount did not become available": "readiness",
+    "S3 mount is not responding; check storage initialization": "readiness",
+    "S3 mount disappeared during storage initialization": "readiness",
+    "S3 mount did not respond before the storage deadline": "timeout",
+    "storage setup timed out": "timeout",
+    "storage operation timed out": "timeout",
+}
+FAILURE_MESSAGES = {
+    "credentials": "authenticated storage setup failed: timed out waiting for task credentials; contact the resource administrator",
+    "mount": "authenticated storage setup failed: could not mount S3 storage; contact the resource administrator",
+    "readiness": "authenticated storage setup failed: S3 storage did not become ready; contact the resource administrator",
+    "timeout": "authenticated storage setup failed: storage setup timed out; contact the resource administrator",
+    "generic": "authenticated storage setup failed; contact the resource administrator",
+}
+
+
+class StorageSetupError(RuntimeError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("storage setup failed")
 
 
 def docker_arguments(metadata, task_id, project_id):
@@ -56,25 +79,35 @@ def prepare(task_id, workdir):
 
     # The helper obtains credentials independently. Never pass application JWTs,
     # AWS credentials, or caller-controlled mount options through sudo.
-    result = subprocess.run(
-        ["sudo", "-n", HELPER, task_id, str(workdir)],
-        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"},
-        capture_output=True,
-        text=True,
-        timeout=135,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", HELPER, task_id, str(workdir)],
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"},
+            capture_output=True,
+            text=True,
+            timeout=135,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise StorageSetupError("timeout") from None
     if result.returncode != 0:
-        raise RuntimeError("storage helper failed")
+        # Accept one exact fixed helper message, with its optional final newline.
+        # Never surface arbitrary output, even when it contains a known message.
+        failure = result.stderr[:-1] if result.stderr.endswith("\n") else result.stderr
+        reason = HELPER_FAILURES.get(failure, "generic") if not result.stdout else "generic"
+        raise StorageSetupError(reason)
     return docker_arguments(json.loads(result.stdout), task_id, project_id)
 
 
 def main():
     try:
         arguments = prepare(os.environ.get("TASK_ID"), Path.cwd())
+    except StorageSetupError as error:
+        print(FAILURE_MESSAGES.get(error.reason, FAILURE_MESSAGES["generic"]), file=sys.stderr)
+        return 1
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired):
         # Helper output must not enter notebook logs, including on failure.
-        print("authenticated storage setup failed; contact the resource administrator", file=sys.stderr)
+        print(FAILURE_MESSAGES["generic"], file=sys.stderr)
         return 1
     print("\n".join(arguments))
     return 0

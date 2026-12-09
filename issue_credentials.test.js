@@ -2,9 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ensureOutputPrefix } = require('./issue_credentials');
+const { ensureOutputPrefix, ensureArchivePrefix } = require('./issue_credentials');
 
 const TASK = '6aeb6b44ec3e8eb8acc81afc';
+const PROJECT = '6aa9558916d2ef0408f48587';
 const session = { AccessKeyId: 'session-access', SecretAccessKey: 'session-secret', SessionToken: 'session-token' };
 
 function mockS3(error) {
@@ -96,4 +97,118 @@ test('invalid task paths are rejected before an S3 client is constructed', async
         }
     );
     assert.equal(created, false);
+});
+
+function mockArchive({ listing = { KeyCount: 0, IsTruncated: false }, listError, putError } = {}) {
+    const writer = mockS3(putError);
+    const options = [];
+    const reads = [];
+    let sourceReads = 0;
+    const source = { accessKeyId: 'server-access', secretAccessKey: 'server-secret' };
+    return {
+        writer,
+        options,
+        reads,
+        sourceReads: () => sourceReads,
+        getSource: () => {
+            sourceReads++;
+            return source;
+        },
+        create: (configuration) => {
+            options.push(configuration);
+            if (options.length === 1) {
+                return {
+                    listObjectsV2: (parameters) => {
+                        reads.push(parameters);
+                        return {
+                            promise: async () => {
+                                if (listError) throw listError;
+                                return listing;
+                            },
+                        };
+                    },
+                };
+            }
+            return writer.create(configuration);
+        },
+    };
+}
+
+test('an empty project archive gets only its conventional marker using server credentials kept in the API', async () => {
+    const mock = mockArchive();
+    await ensureArchivePrefix(PROJECT, session, 'us-east-2', mock.create, mock.getSource);
+    assert.deepEqual(mock.reads, [{ Bucket: 'brainlife', Prefix: `archive/${PROJECT}/`, MaxKeys: 1 }]);
+    assert.equal(mock.options[0].accessKeyId, session.AccessKeyId);
+    assert.equal(mock.options[0].sessionToken, session.SessionToken);
+    assert.equal(mock.options[1].accessKeyId, 'server-access');
+    assert.equal(mock.options[1].secretAccessKey, 'server-secret');
+    assert.equal(Object.hasOwn(mock.options[1], 'sessionToken'), false);
+    assert.equal(mock.sourceReads(), 1);
+    assert.deepEqual(mock.writer.calls, [
+        {
+            Bucket: 'brainlife',
+            Key: `archive/${PROJECT}/`,
+            Body: '',
+            ContentLength: 0,
+            ContentType: 'application/x-directory',
+        },
+    ]);
+    assert.equal(mock.writer.request.httpRequest.headers['If-None-Match'], '*');
+});
+
+test('an existing project archive is checked with the scoped session and never written', async () => {
+    for (const key of [`archive/${PROJECT}/`, `archive/${PROJECT}/dataset/file.nii.gz`]) {
+        const mock = mockArchive({ listing: { KeyCount: 1, IsTruncated: false, Contents: [{ Key: key }] } });
+        await ensureArchivePrefix(PROJECT, session, 'us-east-2', mock.create, mock.getSource);
+        assert.equal(mock.sourceReads(), 0);
+        assert.equal(mock.options.length, 1);
+        assert.equal(mock.writer.calls.length, 0);
+    }
+});
+
+test('concurrent archive marker creation cannot overwrite an existing object', async () => {
+    for (const putError of [{ statusCode: 412 }, { code: 'PreconditionFailed' }]) {
+        const mock = mockArchive({ putError });
+        await ensureArchivePrefix(PROJECT, session, 'us-east-2', mock.create, mock.getSource);
+        assert.equal(mock.writer.calls.length, 1);
+        assert.equal(mock.writer.request.httpRequest.headers['If-None-Match'], '*');
+    }
+});
+
+test('archive listing denial or malformed metadata never falls back to a privileged read or write', async () => {
+    const cases = [
+        { listError: { statusCode: 403, message: 'session-token' } },
+        { listing: {} },
+        { listing: { KeyCount: 0, IsTruncated: true } },
+        { listing: { KeyCount: 0, IsTruncated: false, Contents: {} } },
+    ];
+    for (const options of cases) {
+        const mock = mockArchive(options);
+        await assert.rejects(ensureArchivePrefix(PROJECT, session, 'us-east-2', mock.create, mock.getSource), {
+            code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
+            message: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
+        });
+        assert.equal(mock.sourceReads(), 0);
+        assert.equal(mock.writer.calls.length, 0);
+    }
+});
+
+test('archive marker denial aborts without an unconditional write or exposing server credentials', async () => {
+    for (const putError of [{ statusCode: 403 }, { statusCode: 409 }, { message: 'server-secret' }]) {
+        const mock = mockArchive({ putError });
+        await assert.rejects(ensureArchivePrefix(PROJECT, session, 'us-east-2', mock.create, mock.getSource), {
+            code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
+            message: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
+        });
+        assert.equal(mock.writer.calls.length, 1);
+    }
+});
+
+test('invalid project paths never construct a client or load server storage credentials', async () => {
+    const mock = mockArchive();
+    await assert.rejects(ensureArchivePrefix('../tasks/x', session, 'us-east-2', mock.create, mock.getSource), {
+        code: 'INVALID_PROJECT_ID',
+    });
+    assert.equal(mock.options.length, 0);
+    assert.equal(mock.sourceReads(), 0);
 });

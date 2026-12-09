@@ -74,6 +74,15 @@ notebooks or returned by the public bootstrap API.
 Before delivering a session, the issuer conditionally creates a zero-byte S3
 directory marker at `tasks/<task-id>/` using that scoped session. This lets an
 empty output folder mount successfully; existing objects are never overwritten.
+For an empty project archive, the scoped session first checks its exact prefix.
+The API then creates a missing directory marker with its existing storage
+credentials. Those credentials stay on the API server, and the notebook session
+retains read-only archive access. Empty projects can therefore start normally.
+
+The S3 archive mount contains that project's S3 objects. `/input` and
+`/notebook/input` contain group-analysis secondary outputs when available. Other
+primary archive backends are served by Warehouse's authenticated dataset-download
+API; these mounts do not automatically provide a unified primary archive view.
 
 | Host | Installed files |
 | --- | --- |

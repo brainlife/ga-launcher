@@ -269,8 +269,10 @@ test('federated sessions last two hours with a bounded inline policy and no unre
 
 function mockRuntime(data = fixture()) {
     const requests = [];
+    const initializedProjects = [];
     return {
         requests,
+        initializedProjects,
         getTask: async () => data.task,
         getResource: async () => data.resource,
         getProjectByGroup: async (group) => {
@@ -303,6 +305,14 @@ function mockRuntime(data = fixture()) {
             assert.equal(credentials.SessionToken, 'test-session');
             assert.equal(region, 'us-east-2');
         },
+        ensureArchivePrefix: async (projectId, credentials, region) => {
+            assert.equal(projectId, data.project._id);
+            assert.equal(credentials.AccessKeyId, 'test-access');
+            assert.equal(credentials.SecretAccessKey, 'test-secret');
+            assert.equal(credentials.SessionToken, 'test-session');
+            assert.equal(region, 'us-east-2');
+            initializedProjects.push(projectId);
+        },
     };
 }
 
@@ -318,6 +328,46 @@ test('issuer validates authorization before STS and produces only short-lived cr
     assert.equal(result.Region, 'us-east-2');
     assert.equal(result.SessionToken, 'test-session');
     assert.ok(Date.parse(result.Expiration) > Date.now());
+    assert.deepEqual(runtime.initializedProjects, [PROJECT]);
+});
+
+test('a new requested launch initializes only its authoritative project without granting archive writes', async () => {
+    const data = fixture();
+    data.task.status = 'requested';
+    const runtime = mockRuntime(data);
+    const result = await issueCredentials(TASK, runtime);
+    assert.deepEqual(runtime.initializedProjects, [PROJECT]);
+    const policy = JSON.parse(runtime.requests[0].Policy);
+    assert.equal(
+        permitted(policy, 's3:PutObject', `arn:aws:s3:::brainlife/archive/${PROJECT}/`, undefined, true),
+        false
+    );
+    assert.equal(result.AccessKeyId, 'test-access');
+    assert.equal(result.SecretAccessKey, 'test-secret');
+});
+
+test('untrusted project substitution and revoked access cannot initialize any archive prefix', async () => {
+    for (const change of [
+        (data) => {
+            data.task.config.project._id = OTHER;
+        },
+        (data) => {
+            data.ownerGroupIds = [];
+        },
+        (data) => {
+            data.readableProjectIds = [];
+        },
+        (data) => {
+            data.project.removed = true;
+        },
+    ]) {
+        const data = fixture();
+        change(data);
+        const runtime = mockRuntime(data);
+        await assert.rejects(issueCredentials(TASK, runtime));
+        assert.deepEqual(runtime.initializedProjects, []);
+        assert.deepEqual(runtime.requests, []);
+    }
 });
 
 test('each renewal reevaluates membership and does not call STS following revocation', async () => {
@@ -337,6 +387,17 @@ test('issuer does not return a credential envelope if output marker initializati
         });
     };
     await assert.rejects(issueCredentials(TASK, runtime), { code: 'OUTPUT_PREFIX_INITIALIZATION_FAILED' });
+    assert.equal(runtime.requests.length, 1);
+});
+
+test('issuer does not return credentials if authorized archive initialization fails', async () => {
+    const runtime = mockRuntime();
+    runtime.ensureArchivePrefix = async () => {
+        throw Object.assign(new Error('ARCHIVE_PREFIX_INITIALIZATION_FAILED'), {
+            code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED',
+        });
+    };
+    await assert.rejects(issueCredentials(TASK, runtime), { code: 'ARCHIVE_PREFIX_INITIALIZATION_FAILED' });
     assert.equal(runtime.requests.length, 1);
 });
 
